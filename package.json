@@ -29,6 +29,7 @@
     "db:migrate": "drizzle-kit migrate",
     "db:check": "tsx server/scripts/check-database.ts",
     "db:inspect": "tsx server/scripts/inspect-database.ts",
+    "db:diagnose-org-workspace": "tsx server/scripts/ops-diagnose-org-workspace.ts",
     "db:reset": "tsx server/scripts/reset-sendstack-db.ts",
     "seed:demo-users": "tsx server/scripts/seed-demo-users.ts",
     "bootstrap:admin": "tsx server/scripts/bootstrap-admin.ts",

@@ -22,7 +22,7 @@ import { withDatabaseDeadline } from "./lib/database-deadline.js";
 import { auditRequestContextFromHeaders } from "./lib/request-context.js";
 import { consumeColdStartRequestFlag, logApiRequest, logStartup, safeErrorLabel } from "./lib/startup-log.js";
 import { getSessionUser } from "./lib/session.js";
-import { isSuperAdminRole } from "./lib/org-workspace.js";
+import { ensureOrgWorkspaceUser, isSuperAdminRole } from "./lib/org-workspace.js";
 import { getAppFeatureSettings } from "./services/app-feature-settings.js";
 import { publicRegistrationSchema } from "./validation/admin-users.js";
 import { claimSignupCode, releaseSignupCodeClaim } from "./services/signup-codes.js";
@@ -404,7 +404,12 @@ const globalForApp = globalThis as typeof globalThis & {
 /** Singleton Hono app for Vercel serverless (warm invocations reuse the instance). */
 export function getSendStackApp(): Hono {
   if (!globalForApp.sendStackHonoApp) {
-    globalForApp.sendStackHonoApp = createSendStackApp(loadEnv(), { seedAccess: false }).app;
+    const { app, db } = createSendStackApp(loadEnv(), { seedAccess: false });
+    globalForApp.sendStackHonoApp = app;
+    // Lightweight only — never full seedAccessControl on the Vercel request path.
+    void ensureOrgWorkspaceUser(db).catch((error) => {
+      console.error("[workspace] ensure org workspace user failed", safeErrorLabel(error));
+    });
   }
   return globalForApp.sendStackHonoApp;
 }

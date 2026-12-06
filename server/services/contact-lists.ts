@@ -3,6 +3,7 @@ import { and, desc, eq, inArray, sql } from "drizzle-orm";
 import type { Database } from "../db/index.js";
 import { contactListMembers, contactLists, contacts } from "../db/schema.js";
 import { AUDIT_ACTIONS } from "../lib/audit-taxonomy.js";
+import { ensureOrgWorkspaceUser, ORG_WORKSPACE_USER_ID } from "../lib/org-workspace.js";
 import type { ContactListFilters } from "./contacts.js";
 import { iterateMatchingContactIdChunks } from "./contacts.js";
 import { recordAuditEvent } from "./audit-log.js";
@@ -65,6 +66,10 @@ export async function createContactList(
   input: { name: string; description?: string; isTestList?: boolean },
   actorUserId?: string,
 ) {
+  if (userId === ORG_WORKSPACE_USER_ID) {
+    await ensureOrgWorkspaceUser(db);
+  }
+
   try {
     const [row] = await db
       .insert(contactLists)
@@ -90,6 +95,7 @@ export async function createContactList(
   } catch (error) {
     const pgCode = (error as { code?: string }).code;
     if (pgCode === "23505") throw new Error("DUPLICATE_NAME", { cause: error });
+    if (pgCode === "23503") throw new Error("WORKSPACE_OWNER_MISSING", { cause: error });
     throw error;
   }
 }

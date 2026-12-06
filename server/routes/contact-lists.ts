@@ -6,7 +6,11 @@ import { loadEnv } from "../env.js";
 import { AUDIT_ACTIONS } from "../lib/audit-taxonomy.js";
 import { validationError } from "../lib/http-errors.js";
 import { clientIpFromRequest, userAgentFromRequest } from "../lib/request-context.js";
-import { canViewAllRecipients, resolveRecipientOwnerId } from "../lib/org-workspace.js";
+import {
+  canViewAllRecipients,
+  ensureOrgWorkspaceUser,
+  resolveRecipientOwnerId,
+} from "../lib/org-workspace.js";
 import { getSessionUser } from "../lib/session.js";
 import { userHasPermission } from "../services/access-control.js";
 import { recordAuditEvent } from "../services/audit-log.js";
@@ -70,12 +74,22 @@ export function registerContactListRoutes(app: Hono) {
 
     try {
       const ownerId = resolveRecipientOwnerId(user);
+      await ensureOrgWorkspaceUser(db);
       const row = await createContactList(db, ownerId, parsed.data, user.id);
       if (!row) return c.json({ error: "Could not create list" }, 500);
       return c.json({ list: serializeContactList(row, 0, true, true) }, 201);
     } catch (error) {
       if (error instanceof Error && error.message === "DUPLICATE_NAME") {
         return c.json({ error: "A list with this name already exists" }, 409);
+      }
+      if (error instanceof Error && error.message === "WORKSPACE_OWNER_MISSING") {
+        return c.json(
+          {
+            error:
+              "Organization workspace is not ready. Apply database migrations (0018) or retry after the workspace owner is provisioned.",
+          },
+          503,
+        );
       }
       throw error;
     }

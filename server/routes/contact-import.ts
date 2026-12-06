@@ -4,7 +4,7 @@ import { createLiveDb } from "../db/index.js";
 import { loadEnv } from "../env.js";
 import { CsvParseError } from "../lib/csv-parse.js";
 import { validationError } from "../lib/http-errors.js";
-import { resolveRecipientOwnerId } from "../lib/org-workspace.js";
+import { ensureOrgWorkspaceUser, resolveRecipientOwnerId } from "../lib/org-workspace.js";
 import { getSessionUser } from "../lib/session.js";
 import { executeCsvImport, previewCsvImport } from "../services/contact-import.js";
 import {
@@ -51,6 +51,7 @@ export function registerContactImportRoutes(app: Hono) {
     if (!parsed.success) return c.json(validationError(parsed.error), 400);
 
     try {
+      await ensureOrgWorkspaceUser(db);
       const result = await executeCsvImport(
         db,
         ownerId,

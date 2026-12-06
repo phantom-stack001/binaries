@@ -11,6 +11,7 @@ import {
 import { getAppName } from "../lib/brand.js";
 import { isValidEmail, normalizeEmail } from "../lib/email-normalization.js";
 import { AUDIT_ACTIONS } from "../lib/audit-taxonomy.js";
+import { ensureOrgWorkspaceUser, ORG_WORKSPACE_USER_ID } from "../lib/org-workspace.js";
 import { CONTACT_LIMITS, type SubscriptionStatus } from "../validation/contacts.js";
 import { recordAuditEvent } from "./audit-log.js";
 
@@ -351,6 +352,10 @@ export async function createContact(
   },
   actorUserId?: string,
 ) {
+  if (userId === ORG_WORKSPACE_USER_ID) {
+    await ensureOrgWorkspaceUser(db);
+  }
+
   const email = normalizeEmail(input.email);
   if (!isValidEmail(email)) {
     throw new Error("INVALID_EMAIL");
@@ -410,6 +415,9 @@ export async function createContact(
     const pgCode = (error as { code?: string }).code;
     if (pgCode === "23505") {
       throw new Error("DUPLICATE_EMAIL", { cause: error });
+    }
+    if (pgCode === "23503") {
+      throw new Error("WORKSPACE_OWNER_MISSING", { cause: error });
     }
     throw error;
   }

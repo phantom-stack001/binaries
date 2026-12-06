@@ -77,6 +77,7 @@ describe("vercel fetch handler", () => {
     expect(appSource).toContain("registerMailRoutes");
     expect(appSource).toContain('app.all("/api/auth/*"');
     expect(appSource).toContain("seedAccess: false");
+    expect(appSource).toContain("ensureOrgWorkspaceUser");
     expect(appSource).toContain("sendStackHonoApp");
     expect(appSource).toContain("logApiRequest");
     expect(appSource).not.toContain("email-processing.worker");

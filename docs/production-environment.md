@@ -133,6 +133,18 @@ Same as worker for queue/Redis (`loadWorkerEnv()`). Does not send mail itself. M
 | Inbox | Resend receiving when `RESEND_INBOUND_EMAIL` is set (filtered to that address); otherwise Spacemail IMAP `INBOX`. |
 | Campaign send | Simulation when `QUEUE_SIMULATION_ONLY=true`; live BullMQ delivery when `false`. |
 
+## Shared organization workspace
+
+Lists, recipients, campaigns, and queue jobs are owned by the synthetic user `org_workspace` (migration `0018_share_org_workspace_data`). If the app deploys with that scoping before the migration runs, existing rows remain under real user ids and look “missing”, and `POST /api/contact-lists` can fail with SQLSTATE `23503` until the workspace user exists.
+
+```bash
+# Read-only ownership / workspace checks (requires reachable DATABASE_URL)
+npm run db:diagnose-org-workspace
+
+# After a backup/snapshot, apply pending migrations including 0018
+npm run db:migrate
+```
+
 ## Validation
 
 ```bash
@@ -151,4 +163,5 @@ npm run env:check -- --production --file=.env.production
 - [ ] Production URLs use HTTPS and align across `VITE_APP_URL`, `FRONTEND_URL`, `BETTER_AUTH_URL`.
 - [ ] `QUEUE_SIMULATION_ONLY` intentionally set (`true` for dry-run, `false` only when worker has mail credentials + daily cap).
 - [ ] Migration `0015_campaign_delivery_statuses` applied before enabling live delivery.
+- [ ] Migration `0018_share_org_workspace_data` applied so shared lists/recipients/campaigns/queue jobs are visible under `org_workspace`.
 - [ ] Development `.env` credentials are not copied to production without a deliberate rotation strategy.

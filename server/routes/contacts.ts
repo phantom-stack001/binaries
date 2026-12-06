@@ -116,6 +116,15 @@ export function registerContactRoutes(app: Hono) {
         if (error.message === "DUPLICATE_EMAIL") {
           return c.json({ error: "A contact with this email already exists" }, 409);
         }
+        if (error.message === "WORKSPACE_OWNER_MISSING") {
+          return c.json(
+            {
+              error:
+                "Organization workspace is not ready. Apply database migrations (0018) or retry after the workspace owner is provisioned.",
+            },
+            503,
+          );
+        }
       }
       throw error;
     }
