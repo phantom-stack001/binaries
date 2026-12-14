@@ -1,7 +1,15 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
-const queueAdd = vi.fn(async () => ({ id: "bull-1" }));
-const recordQueueEventMock = vi.fn(async (_db: unknown, _event: unknown) => undefined);
+const queueAdd = vi.fn(async (name: unknown, data: unknown, options: unknown) => {
+  void name;
+  void data;
+  void options;
+  return { id: "bull-1" };
+});
+const recordQueueEventMock = vi.fn(async (db: unknown, event: unknown) => {
+  void db;
+  void event;
+});
 
 vi.mock("../queue/connection.js", () => ({
   isQueueEnabled: () => true,
@@ -63,11 +71,13 @@ describe("publishPendingDeliveryJobs", () => {
     expect(queueAdd).toHaveBeenCalledWith(
       "process",
       { deliveryJobId: "job_1" },
-      expect.objectContaining({ jobId: "email-job_1" }),
+      expect.objectContaining({
+        jobId: expect.stringMatching(/^email-job_1-[0-9a-z]+-[0-9a-f]{8}$/),
+      }),
     );
     expect(updates[0]).toMatchObject({
       status: "queued",
-      bullmqJobId: "email-job_1",
+      bullmqJobId: expect.stringMatching(/^email-job_1-[0-9a-z]+-[0-9a-f]{8}$/),
     });
     expect(recordQueueEventMock).toHaveBeenCalledWith(
       db,
@@ -102,8 +112,40 @@ describe("publishPendingDeliveryJobs", () => {
     expect(queueAdd).toHaveBeenCalledWith(
       "process",
       { deliveryJobId: "job_only" },
-      expect.objectContaining({ jobId: "email-job_only" }),
+      expect.objectContaining({
+        jobId: expect.stringMatching(/^email-job_only-[0-9a-z]+-[0-9a-f]{8}$/),
+      }),
     );
+  });
+
+  it("uses a new BullMQ id when the same delivery job is published again", async () => {
+    const job = makePendingJob();
+    const db = {
+      select: vi.fn(() => ({
+        from: vi.fn(() => ({
+          where: vi.fn(() => ({
+            limit: vi.fn(async () => [job]),
+          })),
+        })),
+      })),
+      update: vi.fn(() => ({
+        set: vi.fn(() => ({
+          where: vi.fn(async () => undefined),
+        })),
+      })),
+    };
+
+    await publishPendingDeliveryJobs(db as never, "camp_1");
+    await publishPendingDeliveryJobs(db as never, "camp_1");
+
+    const calls = queueAdd.mock.calls as unknown as Array<[string, unknown, { jobId?: string }]>;
+    const firstId = calls[0]?.[2]?.jobId;
+    const secondId = calls[1]?.[2]?.jobId;
+    expect(firstId).toEqual(expect.stringMatching(/^email-job_1-/));
+    expect(secondId).toEqual(expect.stringMatching(/^email-job_1-/));
+    expect(secondId).not.toBe(firstId);
+    expect(String(firstId)).not.toContain(":");
+    expect(String(secondId)).not.toContain(":");
   });
 });
 

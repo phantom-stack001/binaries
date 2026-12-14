@@ -1,4 +1,4 @@
-import { eq } from "drizzle-orm";
+import { and, eq, isNull } from "drizzle-orm";
 
 import type { Database } from "../db/index.js";
 import { campaigns, deliveryJobAttempts, deliveryJobs } from "../db/schema.js";
@@ -66,6 +66,10 @@ export async function deliverCampaignJob(
   const [job] = await db.select().from(deliveryJobs).where(eq(deliveryJobs.id, deliveryJobId)).limit(1);
   if (!job) {
     return { outcome: "failed", code: "job_not_found", message: "Job not found", retryable: false };
+  }
+
+  if (job.providerMessageId) {
+    return { outcome: "completed", providerMessageId: job.providerMessageId };
   }
 
   const [campaign] = await db.select().from(campaigns).where(eq(campaigns.id, job.campaignId)).limit(1);
@@ -223,7 +227,14 @@ export async function persistDeliveryOutcome(
         lastErrorMessage: result.message,
         skipReason: null,
       })
-      .where(eq(deliveryJobs.id, deliveryJobId));
+      .where(
+        and(
+          eq(deliveryJobs.id, deliveryJobId),
+          eq(deliveryJobs.attemptCount, attemptNumber),
+          eq(deliveryJobs.status, "processing"),
+          isNull(deliveryJobs.providerMessageId),
+        ),
+      );
     await recordQueueEvent(db, {
       deliveryJobId,
       eventType: "job_paused_requeued",

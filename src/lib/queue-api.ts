@@ -190,8 +190,20 @@ export function pauseCampaignQueue(campaignId: string) {
   return request(`/api/campaigns/${campaignId}/pause`, { method: "POST" });
 }
 
+export type ResumeCampaignResult = {
+  campaign: {
+    id: string;
+    status: string;
+    queuePaused: boolean;
+    queueGeneration: number;
+  };
+  published: number;
+  alreadyQueued: number;
+  worker?: WorkerHealth;
+};
+
 export function resumeCampaignQueue(campaignId: string) {
-  return request(`/api/campaigns/${campaignId}/resume`, { method: "POST" });
+  return request<ResumeCampaignResult>(`/api/campaigns/${campaignId}/resume`, { method: "POST" });
 }
 
 export function retryQueueJob(jobId: string) {

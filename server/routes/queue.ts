@@ -20,6 +20,7 @@ import {
   serializeDeliveryJob,
 } from "../services/queue-service.js";
 import { reconcileOrphanedPendingJobs } from "../services/queue-reconciliation.js";
+import { resumeFailureHttp } from "../services/campaign-resume.js";
 import { serializeCampaign } from "../services/campaigns.js";
 import { campaignIdParamSchema } from "../validation/campaigns.js";
 import {
@@ -164,13 +165,17 @@ export function registerQueueRoutes(app: Hono) {
     if (!params.success) return c.json({ error: "Campaign not found" }, 404);
 
     try {
-      const row = await resumeCampaignQueue(db, resolveCampaignOwnerId(user), params.data.id, user.id);
-      if (!row) return c.json({ error: "Campaign not found" }, 404);
-      return c.json({ campaign: serializeCampaign(row) });
+      const result = await resumeCampaignQueue(db, resolveCampaignOwnerId(user), params.data.id, user.id);
+      if (!result) return c.json({ error: "Campaign not found" }, 404);
+      return c.json({
+        campaign: serializeCampaign(result.campaign),
+        published: result.published,
+        alreadyQueued: result.alreadyQueued,
+        worker: result.worker,
+      });
     } catch (error) {
-      if (error instanceof Error && error.message === "NOT_RESUMABLE") {
-        return c.json({ error: "Campaign cannot be resumed" }, 400);
-      }
+      const mapped = error instanceof Error ? resumeFailureHttp(error.message) : null;
+      if (mapped) return c.json({ error: mapped.error }, mapped.status);
       throw error;
     }
   });

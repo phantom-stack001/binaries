@@ -9,6 +9,7 @@ import {
 import {
   campaignDispatchBullmqJobId,
   emailProcessingBullmqJobId,
+  nextEmailProcessingBullmqJobId,
 } from "../queue/job-types.js";
 
 describe("redis URL helpers", () => {
@@ -72,8 +73,15 @@ describe("bullmq job id helpers", () => {
     const deliveryJobId = "dj_01abc";
     const campaignId = "camp_01xyz";
     expect(emailProcessingBullmqJobId(deliveryJobId)).toBe(`email-${deliveryJobId}`);
+    expect(emailProcessingBullmqJobId(deliveryJobId, "m1")).toBe(`email-${deliveryJobId}-m1`);
     expect(campaignDispatchBullmqJobId(campaignId, 2)).toBe(`dispatch-${campaignId}-2`);
     expect(emailProcessingBullmqJobId(deliveryJobId)).not.toContain(":");
     expect(campaignDispatchBullmqJobId(campaignId, 2)).not.toContain(":");
+    const first = nextEmailProcessingBullmqJobId(deliveryJobId);
+    const second = nextEmailProcessingBullmqJobId(deliveryJobId);
+    expect(first).not.toBe(second);
+    expect(first.startsWith(`email-${deliveryJobId}-`)).toBe(true);
+    expect(first).not.toContain(":");
+    expect(second).not.toContain(":");
   });
 });

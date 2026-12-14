@@ -2,6 +2,8 @@ import { render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
+const notify = vi.hoisted(() => vi.fn());
+
 vi.mock("@/lib/queue-api", () => ({
   enqueueCampaignSimulation: vi.fn(),
   pauseCampaignQueue: vi.fn(),
@@ -10,10 +12,10 @@ vi.mock("@/lib/queue-api", () => ({
 }));
 
 vi.mock("@/components/notices/AppNotice", () => ({
-  useAppNotice: () => ({ notify: vi.fn() }),
+  useAppNotice: () => ({ notify }),
 }));
 
-import { enqueueCampaignSimulation } from "@/lib/queue-api";
+import { enqueueCampaignSimulation, resumeCampaignQueue } from "@/lib/queue-api";
 import type { Campaign } from "@/lib/campaigns-api";
 import { CampaignQueueActions } from "./CampaignQueueActions";
 
@@ -26,6 +28,8 @@ const campaign = {
 describe("CampaignQueueActions", () => {
   beforeEach(() => {
     vi.mocked(enqueueCampaignSimulation).mockReset();
+    vi.mocked(resumeCampaignQueue).mockReset();
+    notify.mockReset();
   });
 
   it("shows Queuing… and ignores duplicate activate clicks", async () => {
@@ -89,5 +93,69 @@ describe("CampaignQueueActions", () => {
 
     await user.click(screen.getByRole("button", { name: /Send real emails/i }));
     await waitFor(() => expect(enqueueCampaignSimulation).toHaveBeenCalledWith("camp_1"));
+  });
+
+  it("keeps a paused campaign paused when the worker is unavailable", async () => {
+    const user = userEvent.setup();
+    const onUpdated = vi.fn();
+    vi.mocked(resumeCampaignQueue).mockRejectedValue(
+      new Error(
+        "Delivery worker is unavailable. The campaign is still paused. Start the email worker and try again.",
+      ),
+    );
+
+    render(
+      <CampaignQueueActions
+        campaign={{ ...campaign, status: "paused" }}
+        queueEnabled
+        simulationOnly={false}
+        worker={{ status: "stopped", lastSeenAt: null }}
+        onUpdated={onUpdated}
+      />,
+    );
+
+    expect(screen.getByText(/campaign stays paused until a worker is online/i)).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: /Resume delivery/i }));
+
+    expect(await screen.findByRole("alert")).toHaveTextContent(/still paused/i);
+    expect(notify).not.toHaveBeenCalled();
+    expect(onUpdated).not.toHaveBeenCalled();
+  });
+
+  it("reports that pending jobs were queued when resume can continue", async () => {
+    const user = userEvent.setup();
+    const onUpdated = vi.fn();
+    vi.mocked(resumeCampaignQueue).mockResolvedValue({
+      campaign: {
+        id: "camp_1",
+        status: "sending",
+        queuePaused: false,
+        queueGeneration: 3,
+      },
+      published: 4,
+      alreadyQueued: 0,
+      worker: { status: "ready", lastSeenAt: "2026-01-01T00:00:00.000Z" },
+    });
+
+    render(
+      <CampaignQueueActions
+        campaign={{ ...campaign, status: "paused" }}
+        queueEnabled
+        simulationOnly={false}
+        worker={{ status: "ready", lastSeenAt: "2026-01-01T00:00:00.000Z" }}
+        onUpdated={onUpdated}
+      />,
+    );
+
+    expect(screen.queryByText(/stays paused/i)).not.toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: /Resume delivery/i }));
+
+    await waitFor(() =>
+      expect(notify).toHaveBeenCalledWith({
+        tone: "success",
+        message: "Delivery resumed. 4 pending jobs are queued for the worker.",
+      }),
+    );
+    expect(onUpdated).toHaveBeenCalled();
   });
 });

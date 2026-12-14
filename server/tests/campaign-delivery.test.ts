@@ -287,6 +287,35 @@ describe("deliverCampaignJob live submission", () => {
     expect(submitSingleRecipientMessage).not.toHaveBeenCalled();
   });
 
+  it("does not submit again when Resend already accepted the job", async () => {
+    const { deliverCampaignJob } = await import("../services/campaign-delivery-processor.js");
+
+    const job = {
+      id: "job_sent",
+      campaignId: "camp_1",
+      userId: "user_1",
+      campaignRecipientId: "cr_1",
+      status: "processing",
+      providerMessageId: "re_existing",
+    };
+    const db = {
+      select: () => ({
+        from: () => ({
+          where: () => ({
+            limit: async () => [job],
+          }),
+        }),
+      }),
+    };
+
+    await expect(deliverCampaignJob(db as never, "job_sent")).resolves.toEqual({
+      outcome: "completed",
+      providerMessageId: "re_existing",
+    });
+    expect(submitSingleRecipientMessage).not.toHaveBeenCalled();
+    expect(reserveDailySendSlot).not.toHaveBeenCalled();
+  });
+
   it("requeues instead of skipping when the campaign is paused", async () => {
     const { deliverCampaignJob } = await import("../services/campaign-delivery-processor.js");
 

@@ -1,9 +1,9 @@
-import { and, eq, inArray, isNull } from "drizzle-orm";
+import { and, eq, inArray, isNull, or } from "drizzle-orm";
 
 import type { Database } from "../db/index.js";
 import { campaigns, deliveryJobs } from "../db/schema.js";
 import { isQueueEnabled } from "../queue/connection.js";
-import { emailProcessingBullmqJobId } from "../queue/job-types.js";
+import { nextEmailProcessingBullmqJobId } from "../queue/job-types.js";
 import { getEmailProcessingQueue } from "../queue/queues.js";
 import { recordQueueEvent } from "./queue-events.js";
 
@@ -19,8 +19,13 @@ export async function publishPendingDeliveryJobs(
 
   const conditions = [
     eq(deliveryJobs.campaignId, campaignId),
-    eq(deliveryJobs.status, "pending"),
-    isNull(deliveryJobs.bullmqJobId),
+    isNull(deliveryJobs.providerMessageId),
+    or(
+      and(eq(deliveryJobs.status, "pending"), isNull(deliveryJobs.bullmqJobId)),
+      // Pause parks a job as queued and clears its BullMQ id. Those rows are
+      // not waiting in Redis until something publishes them again.
+      and(eq(deliveryJobs.status, "queued"), isNull(deliveryJobs.bullmqJobId)),
+    ),
   ];
   if (options?.jobIds?.length) {
     conditions.push(inArray(deliveryJobs.id, options.jobIds));
@@ -40,7 +45,7 @@ export async function publishPendingDeliveryJobs(
   let published = 0;
 
   for (const job of pending) {
-    const bullId = emailProcessingBullmqJobId(job.id);
+    const bullId = nextEmailProcessingBullmqJobId(job.id);
     const delay =
       job.scheduledAt && job.scheduledAt.getTime() > Date.now()
         ? job.scheduledAt.getTime() - Date.now()
@@ -80,7 +85,12 @@ export async function reconcileOrphanedPendingJobs(db: Database, limit = 200) {
   const rows = await db
     .select({ campaignId: deliveryJobs.campaignId })
     .from(deliveryJobs)
-    .where(and(eq(deliveryJobs.status, "pending"), isNull(deliveryJobs.bullmqJobId)))
+    .where(
+      and(
+        isNull(deliveryJobs.bullmqJobId),
+        or(eq(deliveryJobs.status, "pending"), eq(deliveryJobs.status, "queued")),
+      ),
+    )
     .limit(limit);
 
   const campaignIds = [...new Set(rows.map((r) => r.campaignId))];

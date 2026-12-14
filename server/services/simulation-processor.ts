@@ -1,4 +1,4 @@
-import { and, eq } from "drizzle-orm";
+import { and, eq, isNull } from "drizzle-orm";
 
 import type { Database } from "../db/index.js";
 import {
@@ -208,7 +208,14 @@ export async function persistSimulationOutcome(
         lastErrorMessage: result.message,
         skipReason: null,
       })
-      .where(eq(deliveryJobs.id, deliveryJobId));
+      .where(
+        and(
+          eq(deliveryJobs.id, deliveryJobId),
+          eq(deliveryJobs.attemptCount, attemptNumber),
+          eq(deliveryJobs.status, "processing"),
+          isNull(deliveryJobs.providerMessageId),
+        ),
+      );
     await recordQueueEvent(db, {
       deliveryJobId,
       eventType: "job_paused_requeued",

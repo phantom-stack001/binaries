@@ -1,4 +1,4 @@
-import { and, desc, eq, ilike, isNull, sql } from "drizzle-orm";
+import { and, desc, eq, ilike, inArray, isNull, sql } from "drizzle-orm";
 
 import type { Database } from "../db/index.js";
 import {
@@ -19,7 +19,13 @@ import {
 import { isQueueEnabled } from "../queue/connection.js";
 import { loadQueueEnv } from "../queue/configuration.js";
 import { campaignDispatchBullmqJobId } from "../queue/job-types.js";
-import { getCampaignDispatchQueue } from "../queue/queues.js";
+import { getCampaignDispatchQueue, getEmailProcessingQueue } from "../queue/queues.js";
+import {
+  loadBullJobLiveness,
+  planResumeJobs,
+  resumeBlockReason,
+  type ResumeJobSnapshot,
+} from "./campaign-resume.js";
 import { getDailySendUsage } from "./daily-send-cap.js";
 import { recordQueueEvent } from "./queue-events.js";
 import {
@@ -29,6 +35,7 @@ import {
 import {
   readDispatcherHeartbeat,
   readWorkerHeartbeat,
+  type WorkerHealth,
 } from "./worker-heartbeat.js";
 import type { CampaignStatus } from "../validation/campaigns.js";
 
@@ -543,81 +550,221 @@ export async function pauseCampaignQueue(
   return row ?? null;
 }
 
+export type ResumeCampaignResult = {
+  campaign: NonNullable<Awaited<ReturnType<typeof getCampaignById>>>;
+  published: number;
+  alreadyQueued: number;
+  worker: WorkerHealth;
+};
+
 export async function resumeCampaignQueue(
   db: Database,
   userId: string,
   campaignId: string,
   actorUserId = userId,
-) {
+): Promise<ResumeCampaignResult | null> {
   const campaign = await getCampaignById(db, userId, campaignId);
   if (!campaign) return null;
-  if (campaign.status !== "paused") {
-    throw new Error("NOT_RESUMABLE");
+
+  const worker = isQueueEnabled()
+    ? await readWorkerHeartbeat()
+    : { status: "stopped" as const, lastSeenAt: null };
+  const block = resumeBlockReason({
+    campaignStatus: campaign.status,
+    queueEnabled: isQueueEnabled(),
+    workerStatus: worker.status,
+  });
+  if (block) throw new Error(block);
+
+  const jobRows = await db
+    .select({
+      id: deliveryJobs.id,
+      status: deliveryJobs.status,
+      bullmqJobId: deliveryJobs.bullmqJobId,
+      providerMessageId: deliveryJobs.providerMessageId,
+    })
+    .from(deliveryJobs)
+    .where(eq(deliveryJobs.campaignId, campaignId));
+
+  const snapshots: ResumeJobSnapshot[] = jobRows.map((job) => ({
+    id: job.id,
+    status: job.status,
+    bullmqJobId: job.bullmqJobId,
+    providerMessageId: job.providerMessageId,
+  }));
+
+  let liveness: Awaited<ReturnType<typeof loadBullJobLiveness>>;
+  try {
+    liveness = await loadBullJobLiveness(
+      getEmailProcessingQueue(),
+      snapshots.flatMap((job) => (job.bullmqJobId ? [job.bullmqJobId] : [])),
+    );
+  } catch (error) {
+    console.error(
+      "[queue] resume could not read delivery jobs",
+      campaignId,
+      error instanceof Error ? error.message : "unknown",
+    );
+    throw new Error("RESUME_FAILED", { cause: error });
   }
 
+  const plan = planResumeJobs(snapshots, liveness);
   const nextGeneration = campaign.queueGeneration + 1;
+  const now = new Date();
+  let opened = false;
+  let published: number;
+  let openedRow: NonNullable<Awaited<ReturnType<typeof getCampaignById>>>;
 
-  // Re-open jobs held while paused (worker cleared bullmq id and left them queued).
-  await db
-    .update(deliveryJobs)
-    .set({
-      status: "pending",
-      bullmqJobId: null,
-      finishedAt: null,
-      updatedAt: new Date(),
-      lastErrorCode: null,
-      lastErrorMessage: null,
-    })
-    .where(
-      and(
-        eq(deliveryJobs.campaignId, campaignId),
-        eq(deliveryJobs.queueGeneration, campaign.queueGeneration),
-        eq(deliveryJobs.status, "queued"),
-        sql`${deliveryJobs.bullmqJobId} is null`,
-      ),
+  try {
+    const [updated] = await db
+      .update(campaigns)
+      .set({
+        queuePaused: false,
+        status: "queued",
+        queueGeneration: nextGeneration,
+        revision: campaign.revision + 1,
+        updatedAt: now,
+      })
+      .where(and(eq(campaigns.id, campaignId), eq(campaigns.userId, userId), eq(campaigns.status, "paused")))
+      .returning();
+
+    if (!updated) throw new Error("NOT_RESUMABLE");
+    openedRow = updated;
+    opened = true;
+
+    if (plan.republishIds.length > 0) {
+      await db
+        .update(deliveryJobs)
+        .set({
+          status: "pending",
+          bullmqJobId: null,
+          finishedAt: null,
+          queueGeneration: nextGeneration,
+          updatedAt: now,
+          lastErrorCode: null,
+          lastErrorMessage: null,
+        })
+        .where(
+          and(
+            eq(deliveryJobs.campaignId, campaignId),
+            inArray(deliveryJobs.id, plan.republishIds),
+            isNull(deliveryJobs.providerMessageId),
+          ),
+        );
+    }
+
+    if (plan.keepIds.length > 0) {
+      await db
+        .update(deliveryJobs)
+        .set({ queueGeneration: nextGeneration, updatedAt: now })
+        .where(
+          and(eq(deliveryJobs.campaignId, campaignId), inArray(deliveryJobs.id, plan.keepIds)),
+        );
+    }
+
+    if (plan.alreadyAcceptedIds.length > 0) {
+      await db
+        .update(deliveryJobs)
+        .set({
+          status: "delivered",
+          finishedAt: now,
+          updatedAt: now,
+          lastErrorCode: null,
+          lastErrorMessage: null,
+        })
+        .where(
+          and(
+            eq(deliveryJobs.campaignId, campaignId),
+            inArray(deliveryJobs.id, plan.alreadyAcceptedIds),
+            sql`${deliveryJobs.providerMessageId} is not null`,
+          ),
+        );
+    }
+
+    // Publish onto the email queue here. A dispatch job alone never reaches the
+    // email worker when the dispatcher is down, and reusing the old BullMQ id
+    // is discarded while the paused attempt is still retained.
+    const dispatched = await dispatchCampaignJobs(db, campaignId);
+    if (plan.republishIds.length > 0 && dispatched.published === 0) {
+      throw new Error("RESUME_FAILED");
+    }
+
+    published = dispatched.published;
+  } catch (error) {
+    if (opened && !(error instanceof Error && error.message === "NOT_RESUMABLE")) {
+      try {
+        await db
+          .update(campaigns)
+          .set({
+            status: "paused",
+            queuePaused: true,
+            updatedAt: new Date(),
+          })
+          .where(and(eq(campaigns.id, campaignId), eq(campaigns.userId, userId)));
+      } catch (revertError) {
+        console.error(
+          "[queue] resume revert failed",
+          campaignId,
+          revertError instanceof Error ? revertError.message : "unknown",
+        );
+      }
+    }
+    if (error instanceof Error && error.message === "NOT_RESUMABLE") throw error;
+    if (error instanceof Error && error.message === "RESUME_FAILED") throw error;
+    console.error(
+      "[queue] campaign resume failed",
+      campaignId,
+      error instanceof Error ? error.message : "unknown",
     );
+    throw new Error("RESUME_FAILED", { cause: error });
+  }
 
-  const [row] = await db
-    .update(campaigns)
-    .set({
-      queuePaused: false,
-      status: "queued",
-      queueGeneration: nextGeneration,
-      revision: campaign.revision + 1,
-      updatedAt: new Date(),
-    })
-    .where(and(eq(campaigns.id, campaignId), eq(campaigns.userId, userId)))
-    .returning();
-
-  // Keep non-terminal jobs aligned with the campaign generation after resume.
-  await db
-    .update(deliveryJobs)
-    .set({ queueGeneration: nextGeneration, updatedAt: new Date() })
-    .where(
-      and(
-        eq(deliveryJobs.campaignId, campaignId),
-        eq(deliveryJobs.queueGeneration, campaign.queueGeneration),
-        sql`${deliveryJobs.status} in ('pending', 'queued', 'processing', 'retry_wait')`,
-      ),
+  try {
+    await updateCampaignDeliveryProgress(db, campaignId);
+  } catch (error) {
+    console.error(
+      "[queue] resume progress update failed",
+      campaignId,
+      error instanceof Error ? error.message : "unknown",
     );
+  }
 
-  await recordQueueEvent(db, {
+  try {
+    await recordQueueEvent(db, {
+      campaignId,
+      actorUserId,
+      eventType: "campaign_resumed",
+      metadata: {
+        queueGeneration: nextGeneration,
+        published,
+        alreadyQueued: plan.keepIds.length,
+        republishRequested: plan.republishIds.length,
+        alreadyAccepted: plan.alreadyAcceptedIds.length,
+        workerStatus: worker.status,
+      },
+    });
+  } catch (error) {
+    console.error(
+      "[queue] resume event failed",
+      campaignId,
+      error instanceof Error ? error.message : "unknown",
+    );
+  }
+
+  console.info("[queue] campaign resumed", {
     campaignId,
-    actorUserId,
-    eventType: "campaign_resumed",
-    metadata: { queueGeneration: nextGeneration },
+    published,
+    alreadyQueued: plan.keepIds.length,
+    workerStatus: worker.status,
   });
 
-  if (isQueueEnabled()) {
-    const dispatchQueue = getCampaignDispatchQueue();
-    await dispatchQueue.add(
-      "dispatch",
-      { campaignId },
-      { jobId: campaignDispatchBullmqJobId(campaignId, nextGeneration, Date.now()) },
-    );
-  }
-
-  return row ?? null;
+  const refreshed = await getCampaignById(db, userId, campaignId);
+  return {
+    campaign: refreshed ?? openedRow,
+    published,
+    alreadyQueued: plan.keepIds.length,
+    worker,
+  };
 }
 
 export async function cancelCampaignQueue(
@@ -686,6 +833,9 @@ export async function retryDeliveryJob(
     .limit(1);
 
   if (!job) return null;
+  if (job.providerMessageId) {
+    throw new Error("NOT_RETRYABLE");
+  }
   if (!["simulation_failed", "send_failed", "retry_wait", "pending"].includes(job.status)) {
     throw new Error("NOT_RETRYABLE");
   }

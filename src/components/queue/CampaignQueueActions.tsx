@@ -17,8 +17,26 @@ import {
   pauseCampaignQueue,
   resumeCampaignQueue,
   type DailySendUsage,
+  type ResumeCampaignResult,
   type WorkerHealth,
 } from "@/lib/queue-api";
+
+function workerIsOnline(status: WorkerHealth["status"] | undefined) {
+  return status === "ready" || status === "degraded";
+}
+
+function resumeSuccessMessage(simulationOnly: boolean, result: ResumeCampaignResult) {
+  const noun = simulationOnly ? "Simulation" : "Delivery";
+  if (result.published > 0) {
+    const jobs = `${result.published} pending job${result.published === 1 ? "" : "s"}`;
+    const verb = result.published === 1 ? "is" : "are";
+    return `${noun} resumed. ${jobs} ${verb} queued for the worker.`;
+  }
+  if (result.alreadyQueued > 0) {
+    return `${noun} resumed. The worker already has the remaining jobs.`;
+  }
+  return `${noun} resumed. No pending jobs were waiting.`;
+}
 
 type CampaignQueueActionsProps = {
   campaign: Campaign;
@@ -85,6 +103,17 @@ export function CampaignQueueActions({
     await runLabeled("Queuing…", enqueue, "Campaign delivery started.");
   };
 
+  const resume = async () => {
+    setPendingLabel("Resuming…");
+    const result = await action.run(() => resumeCampaignQueue(campaign.id));
+    if (!result.ok) return;
+    notify({
+      tone: "success",
+      message: resumeSuccessMessage(simulationOnly, result.value),
+    });
+    onUpdated?.();
+  };
+
   return (
     <div className="space-y-2">
       <p className="text-xs text-muted-foreground">
@@ -104,6 +133,13 @@ export function CampaignQueueActions({
                 : "stopped or unavailable"}
           {typeof cap === "number" ? ` · Daily cap ${cap.toLocaleString()}` : null}
           {typeof remaining === "number" ? ` (${remaining.toLocaleString()} remaining today)` : null}
+        </p>
+      ) : null}
+      {canResume && worker && !workerIsOnline(worker.status) ? (
+        <p className="text-sm text-destructive">
+          {worker.status === "connecting"
+            ? "The worker is still connecting. The campaign stays paused until it is online."
+            : "The worker is unavailable. The campaign stays paused until a worker is online."}
         </p>
       ) : null}
       {action.error ? (
@@ -148,13 +184,7 @@ export function CampaignQueueActions({
             disabled={action.pending}
             pending={action.pending && pendingLabel === "Resuming…"}
             pendingLabel="Resuming…"
-            onClick={() =>
-              void runLabeled(
-                "Resuming…",
-                () => resumeCampaignQueue(campaign.id),
-                simulationOnly ? "Simulation resumed." : "Delivery resumed.",
-              )
-            }
+            onClick={() => void resume()}
           >
             {simulationOnly ? "Resume simulation" : "Resume delivery"}
           </Button>
